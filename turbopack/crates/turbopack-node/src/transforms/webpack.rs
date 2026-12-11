@@ -547,6 +547,65 @@ async fn track_loader_resolution(
     Ok(())
 }
 
+/// Tracks a cached CommonJS child lookup following webpack's
+/// `FileSystemInfo.resolveBuildDependencies` without hooking Node's module resolver. Replays the
+/// reconstructed request through Turbopack's resolver and falls back to `session_dependent()` if it
+/// does not resolve to `expected_path`.
+async fn track_build_module_request(
+    lookup_path: FileSystemPath,
+    request: &str,
+    expected_path: &FileSystemPath,
+    bypass_exports: bool,
+) -> Result<()> {
+    if is_absolute_path(request) {
+        Completion::session_dependent().await?;
+        return Ok(());
+    }
+    let Some(expected_realpath) = resolve_tracked_realpath(expected_path).await? else {
+        return Ok(());
+    };
+
+    let options = if bypass_exports {
+        node_cjs_child_resolve_options()
+    } else {
+        node_cjs_resolve_options()
+    };
+
+    // Strip `.js`/`.json`/`.node` so adding an extensionless file or earlier extension invalidates
+    // the cache. If a higher-priority file already existed on disk, retry with the explicit
+    // filename so explicit `require('./foo.json')` keeps persistent caching.
+    const EXTENSIONS: [&str; 3] = [".js", ".json", ".node"];
+    let stripped = EXTENSIONS
+        .iter()
+        .find_map(|ext| request.strip_suffix(ext))
+        .filter(|stem| !stem.is_empty() && !stem.ends_with('/'));
+
+    let primary_request = stripped.unwrap_or(request);
+    if resolve_matches_expected(
+        lookup_path.clone(),
+        Request::parse(Pattern::Constant(RcStr::from(primary_request))),
+        options,
+        &expected_realpath,
+    )
+    .await?
+    {
+        return Ok(());
+    }
+    if stripped.is_some()
+        && resolve_matches_expected(
+            lookup_path,
+            Request::parse(Pattern::Constant(RcStr::from(request))),
+            options,
+            &expected_realpath,
+        )
+        .await?
+    {
+        return Ok(());
+    }
+    Completion::session_dependent().await?;
+    Ok(())
+}
+
 /// Tracks the build dependencies a loader evaluation reported. Paths are relative to `cwd` or
 /// absolute; webpack loaders report them relative so they stay valid task inputs across machines.
 #[turbo_tasks::function]
@@ -555,6 +614,7 @@ async fn build_dependencies_changed(
     tracing_context: Vc<Box<dyn AssetContext>>,
     file_paths: Vec<RcStr>,
     module_paths: Vec<RcStr>,
+    module_requests: Vec<(RcStr, RcStr, RcStr, bool)>,
 ) -> Result<Vc<Completion>> {
     let files = async {
         build_dependency_paths(&cwd, &file_paths)
@@ -580,7 +640,31 @@ async fn build_dependencies_changed(
             .await?;
         Ok::<_, anyhow::Error>(())
     };
-    try_join!(files, modules)?;
+    let requests = async {
+        module_requests
+            .iter()
+            .map(
+                async |(lookup_path, request, expected_path, bypass_exports)| {
+                    if let (Some(lookup_path), Some(expected_path)) = (
+                        build_dependency_path(&cwd, lookup_path).await?,
+                        build_dependency_path(&cwd, expected_path).await?,
+                    ) {
+                        track_build_module_request(
+                            lookup_path,
+                            request,
+                            &expected_path,
+                            *bypass_exports,
+                        )
+                        .await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                },
+            )
+            .try_join()
+            .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    try_join!(files, modules, requests)?;
     Ok(Completion::new())
 }
 
@@ -622,11 +706,11 @@ async fn build_module_changed(
 #[turbo_tasks::function]
 async fn build_dependency_requests_changed(
     cwd: FileSystemPath,
-    requests: Vec<(RcStr, bool)>,
+    requests: Vec<(RcStr, bool, bool)>,
     source: ResolvedVc<Box<dyn Source>>,
     tracing_context: Vc<Box<dyn AssetContext>>,
 ) -> Result<Vc<Completion>> {
-    for (request, is_directory) in requests {
+    for (request, is_directory, trace_module) in requests {
         let request_path = cwd.join(&request)?;
         if matches!(
             &*request_path.get_type().await?,
@@ -710,7 +794,9 @@ async fn build_dependency_requests_changed(
         let supported = match &*entry_type {
             FileSystemEntryType::File if !is_directory => {
                 path.read().await?;
-                build_module_changed(tracing_context, path.clone()).await?;
+                if trace_module {
+                    build_module_changed(tracing_context, path.clone()).await?;
+                }
                 true
             }
             FileSystemEntryType::Directory if is_directory => {
@@ -938,13 +1024,15 @@ pub(super) enum InfoMessage {
         #[serde(default)]
         build_file_paths: Vec<RcStr>,
         #[serde(default)]
-        build_dependency_requests: Vec<(RcStr, bool)>,
+        build_dependency_requests: Vec<(RcStr, bool, bool)>,
         #[serde(default)]
         loaded_build_file_paths: Vec<RcStr>,
         #[serde(default)]
         build_module_paths: Vec<RcStr>,
         #[serde(default)]
         loader_resolutions: Vec<(Vec<RcStr>, RcStr, RcStr)>,
+        #[serde(default)]
+        build_module_requests: Vec<(RcStr, RcStr, RcStr, bool)>,
     },
     EmittedError {
         severity: IssueSeverity,
@@ -1133,6 +1221,7 @@ impl EvaluateContext for WebpackLoaderContext {
                 loaded_build_file_paths,
                 build_module_paths,
                 loader_resolutions,
+                build_module_requests,
             } => {
                 // We only process these dependencies to help with tracking, so if it is disabled
                 // dont bother.
@@ -1179,12 +1268,16 @@ impl EvaluateContext for WebpackLoaderContext {
                     // Transforms by the same loaders report the same build dependencies, so they
                     // share one task instead of each converting every path.
                     let build_dependency_subscriptions = async {
-                        if !loaded_build_file_paths.is_empty() || !build_module_paths.is_empty() {
+                        if !loaded_build_file_paths.is_empty()
+                            || !build_module_paths.is_empty()
+                            || !build_module_requests.is_empty()
+                        {
                             build_dependencies_changed(
                                 self.cwd.clone(),
                                 *self.build_dependency_context,
                                 loaded_build_file_paths,
                                 build_module_paths,
+                                build_module_requests,
                             )
                             .await?;
                         }
@@ -1476,6 +1569,17 @@ impl EvaluateContext for WebpackLoaderContext {
         }
         Ok(())
     }
+}
+
+/// Resolve options for tracking cached CommonJS child dependencies, matching webpack's
+/// `resolveCjsAsChild` (ignores `package.json` `exports` because Node already loaded the file).
+#[turbo_tasks::function]
+async fn node_cjs_child_resolve_options() -> Result<Vc<ResolveOptions>> {
+    let mut options = node_cjs_resolve_options().owned().await?;
+    options
+        .into_package
+        .retain(|field| !matches!(field, ResolveIntoPackage::ExportsField { .. }));
+    Ok(options.cell())
 }
 
 /// Resolve options for tracking webpack loader resolution. Node chooses the file using its active
